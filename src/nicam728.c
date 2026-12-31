@@ -339,11 +339,24 @@ void nicam_mod_input(nicam_mod_t *s, const int16_t audio[NICAM_AUDIO_LEN * 2])
 	memcpy(s->audio, audio, sizeof(int16_t) * NICAM_AUDIO_LEN * 2);
 }
 
+/* Add a contiguous part of the symbol's pulse to the baseband ring.
+ * The signs are constant for the symbol. Keeping the loop linear lets
+ * the compiler process multiple taps together. */
+static inline void _add_symbol_span(cint16_t *bb, const int16_t *taps, int count, int sign_i, int sign_q)
+{
+	for(int i = 0; i < count; i++)
+	{
+		bb[i].i += sign_i * taps[i];
+		bb[i].q += sign_q * taps[i];
+	}
+}
+
+/* Mix the requested number of samples into interleaved I/Q. The ring
+ * cursor and symbol clock carry forward to the next call. */
 int nicam_mod_output(nicam_mod_t *s, int16_t *iq, size_t samples)
 {
 	cint16_t *ciq = (cint16_t *) iq;
-	int x, i;
-	int16_t r;
+	int x;
 	
 	for(x = 0; x < samples;)
 	{
@@ -383,19 +396,16 @@ int nicam_mod_output(nicam_mod_t *s, int16_t *iq, size_t samples)
 		s->dsym &= 0x03;
 		s->frame_bit += 2;
 		
-		/* Encode the symbol */
-		for(i = 0; i < s->ntaps; i++)
-		{
-			r = s->taps[i];
-			s->bb->i += (_syms[s->dsym] & 1 ? r : -r);
-			s->bb->q += (_syms[s->dsym] & 2 ? r : -r);
-			
-			if(++s->bb == s->bb_end)
-			{
-				s->bb = s->bb_start;
-			}
-		}
-		
+		/* A pulse has exactly one ring's worth of taps. Split the
+		 * write at the wrap and leave bb at the same cursor, ready
+		 * for the output loop to consume the first sample. */
+		int first_span = s->bb_end - s->bb;
+		int symbol = _syms[s->dsym];
+		int sign_i = (symbol & 1) ? 1 : -1;
+		int sign_q = (symbol & 2) ? 1 : -1;
+		_add_symbol_span(s->bb, s->taps, first_span, sign_i, sign_q);
+		_add_symbol_span(s->bb_start, s->taps + first_span, s->ntaps - first_span, sign_i, sign_q);
+
 		/* Calculate length of the next block */
 		s->bb_len = s->sps;
 		
