@@ -49,6 +49,7 @@ static void print_usage(void)
 		"      --list-modes               List available modes and exit.\n"
 		"  -s, --samplerate <value>       Set the sample rate in Hz. Default: 16MHz\n"
 		"      --pixelrate <value>        Set the video pixel rate in Hz. Default: Sample rate\n"
+		"      --line-batch <lines>       Experimental PAL RF line batching. Default: 1\n"
 		"  -l, --level <value>            Set the output level. Default: 1.0\n"
 		"  -D, --deviation <value>        Override the mode's FM peak deviation. (Hz)\n"
 		"  -G, --gamma <value>            Override the mode's gamma correction value.\n"
@@ -439,6 +440,7 @@ enum {
 	_OPT_FFMT,
 	_OPT_FOPTS,
 	_OPT_PIXELRATE,
+	_OPT_LINE_BATCH,
 	_OPT_LIST_MODES,
 	_OPT_JSON,
 	_OPT_SHUFFLE,
@@ -456,12 +458,14 @@ int main(int argc, char *argv[])
 {
 	int c;
 	int option_index;
+	int line_batch = 1;
 	static struct option long_options[] = {
 		{ "output",         required_argument, 0, 'o' },
 		{ "mode",           required_argument, 0, 'm' },
 		{ "list-modes",     no_argument,       0, _OPT_LIST_MODES },
 		{ "samplerate",     required_argument, 0, 's' },
 		{ "pixelrate",      required_argument, 0, _OPT_PIXELRATE },
+		{ "line-batch",     required_argument, 0, _OPT_LINE_BATCH },
 		{ "level",          required_argument, 0, 'l' },
 		{ "deviation",      required_argument, 0, 'D' },
 		{ "gamma",          required_argument, 0, 'G' },
@@ -696,6 +700,21 @@ int main(int argc, char *argv[])
 			
 			break;
 		
+		case _OPT_LINE_BATCH:
+		{
+			char *end;
+			long lines = strtol(optarg, &end, 10);
+
+			if(end == optarg || *end != '\0' || lines < 1 || lines > VID_MAX_LINE_BATCH)
+			{
+				fprintf(stderr, "--line-batch requires an integer from 1 to %d.\n", VID_MAX_LINE_BATCH);
+				return(-1);
+			}
+
+			line_batch = lines;
+			break;
+		}
+
 		case 'l': /* -l, --level <value> */
 			s.level = atof(optarg);
 			break;
@@ -1460,7 +1479,7 @@ int main(int argc, char *argv[])
 	vid_conf.secam_field_id_lines = s.secam_field_id_lines;
 	
 	/* Setup video encoder */
-	r = vid_init(&s.vid, s.samplerate, s.pixelrate, &vid_conf);
+	r = vid_init(&s.vid, s.samplerate, s.pixelrate, &vid_conf, line_batch);
 	if(r != VID_OK)
 	{
 		fprintf(stderr, "Unable to initialise video encoder.\n");

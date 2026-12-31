@@ -4039,81 +4039,219 @@ static int _vid_passthru_process(vid_t *s, void *arg, int nlines, vid_line_t **l
 	return(1);
 }
 
+/* Register stages in signal order. Their windows have fixed relative
+ * positions in the line ring and each callback advances one line at a
+ * time. A callback may use more than one line for lookahead or delay.
+ * Registration transfers ownership of arg when a free callback is given. */
 static int _add_lineprocess(vid_t *s, const char *name, int nlines, int thread, void *arg, vid_lineprocess_process_t pprocess, vid_lineprocess_free_t pfree)
 {
-	_lineprocess_t *lp, *p;
-	
-	p = realloc(s->processes, sizeof(_lineprocess_t) * (s->nprocesses + 1));
-	if(!p)
+	vid_line_t **lines = NULL;
+	_lineprocess_t *processes = NULL;
+	_lineprocess_t *p;
+
+	if(s->process_error == VID_OK)
 	{
-		return(VID_OUT_OF_MEMORY);
+		lines = calloc(nlines, sizeof(*lines));
+		if(lines)
+		{
+			processes = realloc(s->processes, sizeof(*processes) * (s->nprocesses + 1));
+		}
 	}
-	
-	s->processes = p;
-	lp = s->nprocesses ? &s->processes[s->nprocesses - 1] : NULL;
-	p = &s->processes[s->nprocesses++];
-	
-	strncpy(p->name, name, 15);
+
+	if(!processes)
+	{
+		/* Keep the first registration error for vid_init. A rejected
+		 * stage never enters the list, so free its private state here. */
+		free(lines);
+		if(pfree) pfree(s, arg);
+		if(s->process_error == VID_OK)
+		{
+			fprintf(stderr, "%s: unable to allocate line process.\n", name);
+			s->process_error = VID_OUT_OF_MEMORY;
+		}
+		return(s->process_error);
+	}
+
+	s->processes = processes;
+	p = &processes[s->nprocesses];
+	memset(p, 0, sizeof(*p));
+	snprintf(p->name, sizeof(p->name), "%s", name);
 	p->vid = s;
 	p->nlines = nlines;
-	p->thread = 0;
+	p->lines = lines;
+	p->thread = thread;
 	p->arg = arg;
 	p->process = pprocess;
 	p->free = pfree;
-	
-	if(thread)
-	{
-		s->nthreads++;
-		p->thread = 1;
-	}
-	
-	p->lines = calloc(sizeof(vid_line_t *), p->nlines);
-	if(!p->lines)
-	{
-		return(VID_OUT_OF_MEMORY);
-	}
-	
-	/* Update required line total */
-	s->olines += p->nlines - (p->thread || lp == NULL || lp->thread ? 0 : 1);
-	
+
+	/* Neighbouring inline stages share one boundary line. Put separate
+	 * workers on disjoint windows so they can run at the same time. */
+	s->olines += nlines;
+	if(s->nprocesses > 0 && !thread && !processes[s->nprocesses - 1].thread) s->olines--;
+	s->nprocesses++;
+
 	return(VID_OK);
 }
 
+/* Run one logical line and slide the stage's window forward. The owning
+ * thread is the only writer of these pointers and the stage's DSP state. */
+static void _run_lineprocess(_lineprocess_t *p)
+{
+	if(p->process) p->process(p->vid, p->arg, p->nlines, p->lines);
+	for(int i = 0; i < p->nlines; i++)
+	{
+		p->lines[i] = p->lines[i]->next;
+	}
+}
+
+/* Workers always enter and leave through the same condition variable.
+ * In particular, a worker started during partial initialisation can be
+ * joined even if the rest of the workers could not be created. */
 static void *_lineprocess_thread(void *priv)
 {
 	_lineprocess_t *p = priv;
-	int i;
-	
+	vid_t *s = p->vid;
+	unsigned int generation = 0;
+
 	fprintf(stderr, "%s: Thread started\n", p->name);
-	
-	while(p->vid->thread_abort == 0)
+	pthread_mutex_lock(&s->work_mutex);
+	for(;;)
 	{
-		if(p->process) p->process(p->vid, p->arg, p->nlines, p->lines);
-		
-		pthread_barrier_wait(&p->vid->process_barrier);
-		
-		for(i = 0; i < p->nlines; i++)
+		while(!s->workers_stop && generation == s->work_generation)
 		{
-			p->lines[i] = p->lines[i]->next;
+			pthread_cond_wait(&s->work_available, &s->work_mutex);
 		}
+		if(s->workers_stop) break;
+
+		generation = s->work_generation;
+		int count = p->work_lines;
+		/* A batch can leave a stage idle while the pipeline fills or
+		 * drains. The coordinator waits only for assigned workers. */
+		if(count == 0) continue;
+
+		pthread_mutex_unlock(&s->work_mutex);
+		for(int i = 0; i < count; i++) _run_lineprocess(p);
+		pthread_mutex_lock(&s->work_mutex);
+
+		if(--s->pending_workers == 0) pthread_cond_signal(&s->work_done);
 	}
-	
-	fprintf(stderr, "%s: Thread ending\n", p->name);
-	
-	/* Ensure all lineprocess theads exit at the same moment,
-	 * or some could block forever at pthread_barrier_wait() */
-	
-	p->vid->nthreads--;
-	
-	do
-	{
-		pthread_barrier_wait(&p->vid->process_barrier);
-	}
-	while(p->vid->nthreads > 0);
-	
+	pthread_mutex_unlock(&s->work_mutex);
 	fprintf(stderr, "%s: Thread ended\n", p->name);
-	
 	return(NULL);
+}
+
+/* Publish every worker's count with the new generation. A worker that
+ * had zero lines in the previous generation may still be waking up, so
+ * the counts and generation must change under the same lock.
+ *
+ * For a batch, pass each completed count to the downstream stage. The
+ * return value is the count completed by the last worker for the sink. */
+static int _dispatch_lineworkers(vid_t *s)
+{
+	int ready = s->rendered_lines;
+
+	pthread_mutex_lock(&s->work_mutex);
+	for(int i = s->first_worker; i < s->nprocesses; i++)
+	{
+		_lineprocess_t *p = &s->processes[i];
+		if(!p->thread) continue;
+
+		if(s->line_batch == 1)
+		{
+			p->work_lines = 1;
+		}
+		else
+		{
+			int complete = p->work_lines;
+			p->work_lines = ready;
+			ready = complete;
+		}
+		if(p->work_lines > 0) s->pending_workers++;
+	}
+	if(s->pending_workers)
+	{
+		s->work_generation++;
+		pthread_cond_broadcast(&s->work_available);
+	}
+	pthread_mutex_unlock(&s->work_mutex);
+	return(ready);
+}
+
+/* Wait before consuming output or submitting another dispatch. Work on
+ * the signal and stage-local state runs outside the dispatch mutex. */
+static void _wait_lineworkers(vid_t *s)
+{
+	pthread_mutex_lock(&s->work_mutex);
+	while(s->pending_workers)
+	{
+		pthread_cond_wait(&s->work_done, &s->work_mutex);
+	}
+	pthread_mutex_unlock(&s->work_mutex);
+}
+
+/* Initialise the dispatch state before launching any worker. On failure
+ * vid_free can stop and join only the threads that actually started. */
+static int _start_lineworkers(vid_t *s)
+{
+	const char *operation = "initialise line worker mutex";
+	int r = pthread_mutex_init(&s->work_mutex, NULL);
+	if(r != 0) goto failed;
+
+	operation = "initialise line work condition";
+	r = pthread_cond_init(&s->work_available, NULL);
+	if(r != 0) goto free_mutex;
+
+	operation = "initialise line completion condition";
+	r = pthread_cond_init(&s->work_done, NULL);
+	if(r != 0) goto free_available;
+	s->workers_ready = 1;
+
+	for(int i = s->first_worker; i < s->nprocesses; i++)
+	{
+		_lineprocess_t *p = &s->processes[i];
+		if(!p->thread) continue;
+		r = pthread_create(&p->pthread, NULL, _lineprocess_thread, p);
+		if(r != 0)
+		{
+			fprintf(stderr, "%s: unable to start line worker: %s\n", p->name, strerror(r));
+			return(VID_ERROR);
+		}
+		p->started = 1;
+	}
+
+	return(VID_OK);
+
+	/* No worker has started on these paths. Release only the objects
+	 * that were initialised and leave workers_ready clear. */
+free_available:
+	pthread_cond_destroy(&s->work_available);
+free_mutex:
+	pthread_mutex_destroy(&s->work_mutex);
+failed:
+	fprintf(stderr, "Unable to %s: %s\n", operation, strerror(r));
+	return(VID_ERROR);
+}
+
+static void _stop_lineworkers(vid_t *s)
+{
+	if(!s->workers_ready) return;
+
+	/* There is no work in flight when the coordinator returns a line
+	 * or fails initialisation. Wake idle workers and join them before
+	 * destroying the dispatch state, including after a partial launch. */
+	pthread_mutex_lock(&s->work_mutex);
+	s->workers_stop = 1;
+	pthread_cond_broadcast(&s->work_available);
+	pthread_mutex_unlock(&s->work_mutex);
+
+	for(int i = s->first_worker; i < s->nprocesses; i++)
+	{
+		_lineprocess_t *p = &s->processes[i];
+		if(p->started) pthread_join(p->pthread, NULL);
+	}
+	pthread_cond_destroy(&s->work_done);
+	pthread_cond_destroy(&s->work_available);
+	pthread_mutex_destroy(&s->work_mutex);
 }
 
 static int _calc_filter_delay(int width, int ntaps)
@@ -4144,9 +4282,7 @@ static int _init_vresampler(vid_t *s, r64_t in_rate, r64_t out_rate, int channel
 	width = fir_int16_output_size(&p->fir[0], s->width);
 	if(width > s->max_width) s->max_width = width;
 	
-	_add_lineprocess(s, "vresampler", 2, 1, p, _vid_filter_process, _vid_filter_free);
-	
-	return(VID_OK);
+	return(_add_lineprocess(s, "vresampler", 2, 1, p, _vid_filter_process, _vid_filter_free));
 }	
 
 static int _init_vfilter(vid_t *s)
@@ -4257,8 +4393,83 @@ static int _init_vfilter(vid_t *s)
 	
 	delay = (ntaps / 2 + width - 1) / width;
 	
-	_add_lineprocess(s, "vfilter", 1 + delay, 1, p, _vid_filter_process, _vid_filter_free);
-	
+	return(_add_lineprocess(s, "vfilter", 1 + delay, 1, p, _vid_filter_process, _vid_filter_free));
+}
+
+/* The batched pipeline currently covers a PAL raster with optional VITS,
+ * followed by contiguous workers. Other pipelines may share frame or
+ * audio state across stages and keep the original one-line schedule. */
+static int _configure_line_schedule(vid_t *s, int line_batch)
+{
+	int output = s->nprocesses - 1;
+
+	s->output_process = &s->processes[output];
+	s->line_batch = line_batch;
+	for(s->first_worker = 0; s->first_worker < output; s->first_worker++)
+	{
+		if(s->processes[s->first_worker].thread) break;
+	}
+	if(line_batch == 1) return(VID_OK);
+
+	int batchable = s->conf.type == VID_RASTER_625 && s->conf.colour_mode == VID_PAL &&
+	                s->conf.modulation == VID_VSB && !s->conf.systeraudio &&
+	                s->processes[0].process == _vid_next_line_raster;
+	for(int i = 1; i < s->first_worker; i++)
+	{
+		if(s->processes[i].process != vits_render) batchable = 0;
+	}
+	for(int i = s->first_worker; i < output; i++)
+	{
+		if(!s->processes[i].thread) batchable = 0;
+	}
+	if(!batchable)
+	{
+		fprintf(stderr, "--line-batch above 1 supports a 625-line PAL VSB raster with optional VITS, resampling and frequency offset.\n");
+		return(VID_ERROR);
+	}
+
+	/* Keep the original distances between line windows. Reserve one
+	 * block for each worker and one each for the raster and sink. The
+	 * raster can finish another block before the sink takes its first line. */
+	s->olines += line_batch * (output - s->first_worker + 2);
+	return(VID_OK);
+}
+
+static int _init_linebuffers(vid_t *s)
+{
+	s->oline = calloc(s->olines, sizeof(*s->oline));
+	if(!s->oline) return(VID_OUT_OF_MEMORY);
+
+	for(int i = 0; i < s->olines; i++)
+	{
+		vid_line_t *l = &s->oline[i];
+		l->output = malloc(sizeof(int16_t) * 2 * s->max_width);
+		if(!l->output) return(VID_OUT_OF_MEMORY);
+
+		for(int x = 0; x < s->max_width; x++)
+		{
+			l->output[x * 2 + 0] = s->blanking_level;
+			l->output[x * 2 + 1] = 0;
+		}
+		l->frame = 1;
+		l->previous = &s->oline[(i + s->olines - 1) % s->olines];
+		l->next = &s->oline[(i + 1) % s->olines];
+	}
+
+	/* Start at the newest line and lay out the windows towards the
+	 * oldest. The output window starts on a blank delay line. */
+	int first = s->olines - 1;
+	for(int i = 0; i < s->nprocesses; i++)
+	{
+		_lineprocess_t *p = &s->processes[i];
+		first -= p->nlines;
+		if(!p->thread && (i == 0 || !s->processes[i - 1].thread)) first++;
+
+		for(int x = 0; x < p->nlines; x++)
+		{
+			p->lines[x] = &s->oline[first + x];
+		}
+	}
 	return(VID_OK);
 }
 
@@ -4308,24 +4519,23 @@ vbidata_lut_t *_render_sync_pulses(vid_t *s, const double syncs[][4], int num)
 	return(lut);
 }
 
-int vid_init(vid_t *s, unsigned int sample_rate, r64_t pixel_rate, const vid_config_t * const conf)
+int vid_init(vid_t *s, unsigned int sample_rate, r64_t pixel_rate,
+            const vid_config_t * const conf, int line_batch)
 {
-	int r, x;
+	int r;
 	int64_t c;
 	double d;
 	double glut[0x100];
 	double width;
 	double level, slevel;
-	vid_line_t *l;
 	
 	/* Seed the system's PRNG, used by some of the video scramblers */
 	srand(time(NULL));
 	
 	memset(s, 0, sizeof(vid_t));
 	s->conf = *conf;
-	
-	/* Cleared just before the threads are started */
-	s->thread_abort = 1;
+
+	if(line_batch < 1 || line_batch > VID_MAX_LINE_BATCH) return(VID_ERROR);
 	
 	/* Defaults */
 	if(s->conf.hline <= 0 && s->conf.interlaced != 0) s->conf.hline = (s->conf.lines + 1) / 2;
@@ -4718,11 +4928,16 @@ int vid_init(vid_t *s, unsigned int sample_rate, r64_t pixel_rate, const vid_con
 		if(r64_cmp(cps->pixel_rate, s->pixel_rate) != 0)
 		{
 			fprintf(stderr, "Enabling resampler\n");
-			_init_vresampler(s,
+			r = _init_vresampler(s,
 				cps->pixel_rate,
 				s->pixel_rate,
 				s->conf.s_video ? 2 : 1
 			);
+			if(r != VID_OK)
+			{
+				vid_free(s);
+				return(r);
+			}
 		}
 	}
 	else if(s->conf.type == VID_MAC)
@@ -4908,16 +5123,26 @@ int vid_init(vid_t *s, unsigned int sample_rate, r64_t pixel_rate, const vid_con
 	
 	if(s->pixel_rate.den != 1 || s->pixel_rate.num != s->sample_rate)
 	{
-		_init_vresampler(s,
+		r = _init_vresampler(s,
 			s->pixel_rate,
 			(r64_t) { s->sample_rate, 1 },
 			s->conf.s_video ? 2 : 1
 		);
+		if(r != VID_OK)
+		{
+			vid_free(s);
+			return(r);
+		}
 	}
 	
 	if(s->conf.vfilter)
 	{
-		_init_vfilter(s);
+		r = _init_vfilter(s);
+		if(r != VID_OK)
+		{
+			vid_free(s);
+			return(r);
+		}
 	}
 	
 	if(s->conf.a2stereo)
@@ -5183,116 +5408,36 @@ int vid_init(vid_t *s, unsigned int sample_rate, r64_t pixel_rate, const vid_con
 	}
 	
 	/* The final process is only for output */
-	_add_lineprocess(s, "output", 1, 0, NULL, NULL, NULL);
-	s->output_process = &s->processes[s->nprocesses - 1];
-	
-	/* Output line buffer(s) */
-	s->oline = calloc(sizeof(vid_line_t), s->olines);
-	if(!s->oline)
+	r = _add_lineprocess(s, "output", 1, 0, NULL, NULL, NULL);
+	if(r == VID_OK) r = _configure_line_schedule(s, line_batch);
+	if(r == VID_OK) r = _init_linebuffers(s);
+	if(r == VID_OK) r = _start_lineworkers(s);
+	if(r != VID_OK)
 	{
 		vid_free(s);
-		return(VID_OUT_OF_MEMORY);
 	}
-	
-	for(r = 0; r < s->olines; r++)
-	{
-		s->oline[r].output = malloc(sizeof(int16_t) * 2 * s->max_width);
-		if(!s->oline[r].output)
-		{
-			vid_free(s);
-			return(VID_OUT_OF_MEMORY);
-		}
-		
-		/* Blank the lines */
-		for(x = 0; x < s->max_width; x++)
-		{
-			s->oline[r].output[x * 2 + 0] = s->blanking_level;
-			s->oline[r].output[x * 2 + 1] = 0;
-		}
-		
-		s->oline[r].width = 0;
-		s->oline[r].frame = 1;
-		s->oline[r].line = 0;
-		s->oline[r].vbialloc = 0;
-		s->oline[r].previous = &s->oline[(r + s->olines - 1) % s->olines];
-		s->oline[r].next = &s->oline[(r + 1) % s->olines];
-		s->oline[r].audio = NULL;
-		s->oline[r].audio_len = 0;
-	}
-	
-	/* Setup lineprocess output windows */
-	l = &s->oline[s->olines - 1];
-	
-	for(r = 0; r < s->nprocesses; r++)
-	{
-		_lineprocess_t *p = &s->processes[r];
-		
-		l -= p->nlines - ((r > 0 && s->processes[r - 1].thread) || p->thread ? 0 : 1);
-		
-		for(x = 0; x < p->nlines; x++)
-		{
-			p->lines[x] = &l[x];
-		}
-	}
-	
-	/* Init thread barrier */
-	s->thread_abort = 0;
-	pthread_barrier_init(&s->process_barrier, NULL, s->nthreads + 1);
-	
-	/* Start threaded processes */
-	for(r = 0; r < s->nprocesses; r++)
-	{
-		if(s->processes[r].thread)
-		{
-			pthread_create(&s->processes[r].pthread, NULL, &_lineprocess_thread, &s->processes[r]);
-		}
-	}
-	
-	return(VID_OK);
+	return(r);
 }
 
 void vid_free(vid_t *s)
 {
 	int i;
 	
-	/* Close the AV source */
+	/* Workers can read from the AV source and use the filter state. Join
+	 * them before releasing either, even on partial initialisation. */
+	_stop_lineworkers(s);
 	av_close(&s->av);
-	
-	/* Wait for threads to end */
-	if(s->thread_abort == 0)
+
+	for(i = 0; i < s->nprocesses; i++)
 	{
-		s->thread_abort = 1;
-		
-		while(s->nthreads > 0)
-		{
-			pthread_barrier_wait(&s->process_barrier);
-		}
-		
-		for(i = 0; i < s->nprocesses; i++)
-		{
-			if(s->processes[i].thread == 1)
-			{
-				pthread_join(s->processes[i].pthread, NULL);
-			}
-			
-			if(s->processes[i].free)
-			{
-				s->processes[i].free(s, s->processes[i].arg);
-			}
-			
-			free(s->processes[i].lines);
-		}
-		
-		free(s->processes);
-		
-		pthread_barrier_destroy(&s->process_barrier);
+		_lineprocess_t *p = &s->processes[i];
+		if(p->free) p->free(s, p->arg);
+		free(p->lines);
 	}
-	
-	if(s->conf.passthru)
-	{
-		fclose(s->passthru);
-		free(s->passline);
-	}
+	free(s->processes);
+
+	if(s->passthru) fclose(s->passthru);
+	free(s->passline);
 	
 	if(s->conf.teletext)
 	{
@@ -5419,72 +5564,135 @@ size_t vid_get_framebuffer_length(vid_t *s)
 	return(sizeof(uint32_t) * s->active_width * s->conf.active_lines);
 }
 
-static vid_line_t *_vid_next_line(vid_t *s)
+static int _at_frame_boundary(const vid_t *s)
 {
-	vid_line_t *l = s->output_process->lines[0];
-	int i, j;
-	
-	/* Load the next frame */
-	if(s->bline == 1 || (s->conf.interlace && s->bline == s->conf.hline))
+	return(s->bline == 1 || (s->conf.interlace && s->bline == s->conf.hline));
+}
+
+/* Only the coordinator reads and positions video frames. All previously
+ * scheduled audio work must be complete before checking source EOF. */
+static int _load_video_frame(vid_t *s)
+{
+	if(av_eof(&s->av)) return(0);
+
+	av_read_video(&s->av, &s->vframe);
+
+	av_rotate_frame(&s->vframe, s->conf.frame_orientation & 3);
+	if(s->conf.frame_orientation & VID_HFLIP) av_hflip_frame(&s->vframe);
+	if(s->conf.frame_orientation & VID_VFLIP) av_vflip_frame(&s->vframe);
+
+	av_crop_frame(&s->vframe,
+		(s->vframe.width - s->active_width) / 2,
+		(s->vframe.height - s->conf.active_lines) / 2,
+		s->active_width,
+		s->conf.active_lines
+	);
+	s->vframe_x = (s->active_width - s->vframe.width) / 2;
+	s->vframe_y = (s->conf.active_lines - s->vframe.height) / 2;
+
+	if(s->conf.cc608)
 	{
-		/* Have we reached the end of the video? */
-		if(av_eof(&s->av))
-		{
-			return(NULL);
-		}
-		
-		av_read_video(&s->av, &s->vframe);
-		
-		av_rotate_frame(&s->vframe, s->conf.frame_orientation & 3);
-		if(s->conf.frame_orientation & VID_HFLIP) av_hflip_frame(&s->vframe);
-		if(s->conf.frame_orientation & VID_VFLIP) av_vflip_frame(&s->vframe);
-		
-		/* Crop frame to fit inside active video area */
-		av_crop_frame(&s->vframe,
-			(s->vframe.width - s->active_width) / 2,
-			(s->vframe.height - s->conf.active_lines) / 2,
-			s->active_width,
-			s->conf.active_lines
-		);
-		
-		/* Calculate frame offset from top left */
-		s->vframe_x = (s->active_width - s->vframe.width) / 2;
-		s->vframe_y = (s->conf.active_lines - s->vframe.height) / 2;
-		
-		/* Extract CC608 subtitles */
-		if(s->conf.cc608)
-		{
-			cc608_fifo_write(&s->cc608.ccfifo, s->vframe.cc608, 2);
-		}
+		cc608_fifo_write(&s->cc608.ccfifo, s->vframe.cc608, 2);
 	}
-	
-	for(i = 0; i < s->nprocesses; i++)
-	{
-		_lineprocess_t *p = &s->processes[i];
-		
-		if(p->thread == 0)
-		{
-			if(p->process)
-			{
-				p->process(p->vid, p->arg, p->nlines, p->lines);
-			}
-			
-			for(j = 0; j < p->nlines; j++)
-			{
-				p->lines[j] = p->lines[j]->next;
-			}
-		}
-	}
-	
-	pthread_barrier_wait(&s->process_barrier);
-	
-	/* Advance the next line/frame counter */
+	return(1);
+}
+
+static void _advance_raster(vid_t *s)
+{
 	if(s->bline++ == s->conf.lines)
 	{
 		s->bline = 1;
 		s->bframe++;
 	}
-	
+}
+
+/* Single-line mode keeps inline stages in their original order. The
+ * workers operate on the other windows of that same logical step. */
+static vid_line_t *_vid_next_line(vid_t *s)
+{
+	/* The sink sees the output window before it advances. Return it
+	 * only when both inline stages and workers have finished this step. */
+	vid_line_t *l = s->output_process->lines[0];
+
+	if(_at_frame_boundary(s) && !_load_video_frame(s)) return(NULL);
+	_dispatch_lineworkers(s);
+	for(int i = 0; i < s->nprocesses; i++)
+	{
+		if(!s->processes[i].thread) _run_lineprocess(&s->processes[i]);
+	}
+	_wait_lineworkers(s);
+	_advance_raster(s);
+
+	return(l);
+}
+
+static int _batch_has_lines(const vid_t *s)
+{
+	/* The caller has already consumed the previous output block. The
+	 * retained counts describe completed work due at the next stage. */
+	if(s->rendered_lines) return(1);
+	for(int i = s->first_worker; i < s->nprocesses - 1; i++)
+	{
+		if(s->processes[i].work_lines) return(1);
+	}
+	return(0);
+}
+
+/* Stop rendering at a frame or field boundary. Drain submitted work
+ * before loading the next frame so the audio and video readers reach
+ * EOF at the same logical step as in single-line mode. */
+static int _batch_render_count(vid_t *s)
+{
+	if(_at_frame_boundary(s))
+	{
+		if(_batch_has_lines(s) || !_load_video_frame(s)) return(0);
+	}
+
+	/* A frame fetch can replace the source buffer. Finish a partial
+	 * block at the next fetch rather than retaining source pointers. */
+	int end = s->conf.lines + 1;
+	if(s->conf.interlace && s->bline < s->conf.hline) end = s->conf.hline;
+	int count = end - s->bline;
+	return(count < s->line_batch ? count : s->line_batch);
+}
+
+/* Each worker accepts the block its predecessor completed on the
+ * previous dispatch. The raster can prepare a new block concurrently.
+ * The stage's own window and DSP state advance once per line, in order. */
+static int _schedule_line_batch(vid_t *s)
+{
+	int render = _batch_render_count(s);
+	if(render == 0 && !_batch_has_lines(s)) return(0);
+
+	/* Advancing completed work also drains the bounded pipeline at EOF.
+	 * No extra logical lines are fabricated to flush the DSP delay. */
+	s->output_lines = _dispatch_lineworkers(s);
+	s->rendered_lines = render;
+
+	for(int i = 0; i < render; i++)
+	{
+		for(int stage = 0; stage < s->first_worker; stage++)
+		{
+			_run_lineprocess(&s->processes[stage]);
+		}
+		_advance_raster(s);
+	}
+	_wait_lineworkers(s);
+	return(1);
+}
+
+/* The sink still consumes individual lines. The coordinator schedules
+ * another block only after the sink has consumed the current one. */
+static vid_line_t *_vid_next_batch_line(vid_t *s)
+{
+	while(s->output_lines == 0)
+	{
+		if(!_schedule_line_batch(s)) return(NULL);
+	}
+
+	vid_line_t *l = s->output_process->lines[0];
+	_run_lineprocess(s->output_process);
+	s->output_lines--;
 	return(l);
 }
 
@@ -5495,7 +5703,7 @@ vid_line_t *vid_next_line(vid_t *s)
 	/* Drop any delay lines introduced by scramblers / filters */
 	do
 	{
-		l = _vid_next_line(s);
+		l = s->line_batch == 1 ? _vid_next_line(s) : _vid_next_batch_line(s);
 		if(l == NULL) return(NULL);
 	}
 	while(l->line < 1);

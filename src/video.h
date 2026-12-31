@@ -47,6 +47,9 @@ typedef struct vid_t vid_t;
 #define VID_ERROR         -1
 #define VID_OUT_OF_MEMORY -2
 
+/* Maximum experimental scheduler batch in raster lines. */
+#define VID_MAX_LINE_BATCH 16
+
 /* Frame type */
 #define VID_RASTER_625 0
 #define VID_RASTER_525 1
@@ -355,8 +358,12 @@ struct _lineprocess_t {
 	vid_t *vid;
 	void *arg;
 	
-	/* Thread handle */
+	/* Worker registration and lifetime. started is set only after
+	 * pthread_create succeeds. work_lines retains the previous block's
+	 * size until the coordinator publishes the next dispatch. */
 	int thread; /* 0 = Main thread, 1 = Separate thread */
+	int started;
+	int work_lines;
 	pthread_t pthread;
 };
 
@@ -508,16 +515,32 @@ struct vid_t {
 	
 	/* Line processes */
 	int nprocesses;
-	int nthreads;
-	int thread_abort;
+	int process_error;
 	_lineprocess_t *processes;
 	_lineprocess_t *output_process;
-	pthread_barrier_t process_barrier;
+
+	/* Worker dispatch. The mutex protects the generation, pending count
+	 * and stop flag. Only the coordinator assigns work or joins workers. */
+	int workers_ready;
+	int workers_stop;
+	unsigned int work_generation;
+	int pending_workers;
+	pthread_mutex_t work_mutex;
+	pthread_cond_t work_available;
+	pthread_cond_t work_done;
+
+	/* Each batch moves one stage per dispatch. The output window is
+	 * consumed a line at a time by the existing sink interface. */
+	int line_batch;
+	int first_worker;
+	int rendered_lines;
+	int output_lines;
 };
 
 extern const vid_configs_t vid_configs[];
 
-extern int vid_init(vid_t *s, unsigned int sample_rate, r64_t pixel_rate, const vid_config_t * const conf);
+extern int vid_init(vid_t *s, unsigned int sample_rate, r64_t pixel_rate,
+                    const vid_config_t * const conf, int line_batch);
 extern void vid_free(vid_t *s);
 extern void vid_info(vid_t *s);
 extern size_t vid_get_framebuffer_length(vid_t *s);

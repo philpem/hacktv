@@ -76,6 +76,14 @@ EXAMPLES
 # Generate a file containing a PAL baseband signal from a video
 $ hacktv -o baseband.bin -m pal example.mkv
 
+# Try batched PAL-I processing without transmitter hardware
+$ hacktv -m i --filter --line-batch 16 -o file:batched-pal-i.iq --type int16 example.mkv
+
+Line batching is experimental. The default is one line per dispatch.
+Use 2 to 16 lines with 625-line PAL VSB output. The batched path supports
+VITS, resampling and frequency offset alongside the normal video and
+audio carriers.
+
 # Transmit a test pattern on UHF channel 31 (PAL System I), 47dB TX gain
 $ hacktv -f 551250000 -m i -g 47 test
 
